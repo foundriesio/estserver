@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 )
@@ -42,13 +43,7 @@ func RegisterEchoHandlers(svcHandler ServiceHandler, e *echo.Echo) {
 			}
 			return c.String(http.StatusInternalServerError, err.Error())
 		}
-		c.Response().Header().Set("Content-Transfer-Encoding", "base64")
-		if c.Request().UserAgent() == "fioconfig-client/2" {
-			// Older versions of fioconfig are requiring status code 201 and were not ignoring an optional `smime-type` extension.
-			// Thus, we have to return whatever it expects for backward compatibility with devices already deployed.
-			return c.Blob(http.StatusCreated, "application/pkcs7-mime", bytes)
-		}
-		return c.Blob(http.StatusOK, "application/pkcs7-mime; smime-type=certs-only", bytes)
+		return certsResponse(c, bytes)
 	})
 	e.POST("/.well-known/est/simplereenroll", func(c echo.Context) error {
 		svc, err := svcHandler.GetService(c.Request().Context(), c.Request().TLS.ServerName)
@@ -67,13 +62,7 @@ func RegisterEchoHandlers(svcHandler ServiceHandler, e *echo.Echo) {
 			}
 			return c.String(http.StatusInternalServerError, err.Error())
 		}
-		c.Response().Header().Set("Content-Transfer-Encoding", "base64")
-		if c.Request().UserAgent() == "fioconfig-client/2" {
-			// Older versions of fioconfig are requiring status code 201 and were not ignoring an optional `smime-type` extension.
-			// Thus, we have to return whatever it expects for backward compatibility with devices already deployed.
-			return c.Blob(http.StatusCreated, "application/pkcs7-mime", bytes)
-		}
-		return c.Blob(http.StatusOK, "application/pkcs7-mime; smime-type=certs-only", bytes)
+		return certsResponse(c, bytes)
 	})
 
 	e.POST("/.well-known/est/serverkeygen", func(c echo.Context) error {
@@ -123,6 +112,31 @@ func RegisterEchoHandlers(svcHandler ServiceHandler, e *echo.Echo) {
 		contentType := "multipart/mixed; boundary=" + mpWriter.Boundary()
 		return c.Blob(http.StatusOK, contentType, mw.Bytes())
 	})
+}
+
+// isLegacyClient reports whether the client expects the response this server
+// gave before RFC 7030 4.2.3 was followed: 201 with a plain
+// application/pkcs7-mime content type, ignoring the optional `smime-type`.
+//
+// Older fioconfig releases require exactly that. Those that rotate
+// certificates (mp-90 up to mp-96) send the EST request with Go's default
+// http.Client, so they identify as `Go-http-client/<version>` and not as
+// `fioconfig-client/2`, which only their JSON requests carry. Newer releases
+// accept both answers.
+func isLegacyClient(c echo.Context) bool {
+	ua := c.Request().UserAgent()
+	return ua == "fioconfig-client/2" || strings.HasPrefix(ua, "Go-http-client/")
+}
+
+// certsResponse sends the certificates of an enrollment as a PKCS7 response as
+// per: https://www.rfc-editor.org/rfc/rfc7030.html#section-4.2.3
+// Clients that cannot handle that get the legacy answer, see isLegacyClient.
+func certsResponse(c echo.Context, body []byte) error {
+	c.Response().Header().Set("Content-Transfer-Encoding", "base64")
+	if isLegacyClient(c) {
+		return c.Blob(http.StatusCreated, "application/pkcs7-mime", body)
+	}
+	return c.Blob(http.StatusOK, "application/pkcs7-mime; smime-type=certs-only", body)
 }
 
 // validateRequest checks that the client has provided a client cert (via mTLS)
