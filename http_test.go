@@ -28,6 +28,20 @@ type testClient struct {
 	srv *httptest.Server
 	ctx context.Context
 	old bool
+	ua  string // overrides the User-Agent of POST requests
+}
+
+// userAgent is what POST requests identify as. Go's default is not usable as
+// the standards-compliant client: it is what the fioconfig releases that need
+// the legacy response send.
+func (tc testClient) userAgent() string {
+	if tc.old {
+		return "fioconfig-client/2"
+	}
+	if tc.ua != "" {
+		return tc.ua
+	}
+	return "est-test-client/1.0"
 }
 
 type responseChecker func(t *testing.T, res *http.Response)
@@ -60,9 +74,7 @@ func (tc testClient) POST(t *testing.T, resource string, data []byte, cert *tls.
 	req, err := http.NewRequest("POST", url, bytes.NewBuffer(data))
 	require.Nil(t, err)
 	req.Header.Set("Content-Type", "application/pkcs10")
-	if tc.old {
-		req.Header.Set("User-Agent", "fioconfig-client/2")
-	}
+	req.Header.Set("User-Agent", tc.userAgent())
 	res, err := client.Do(req)
 
 	require.Nil(t, err)
@@ -164,6 +176,43 @@ func TestSimpleEnroll(t *testing.T) {
 		cert := p7.Certificates[0]
 		require.Equal(t, cn, cert.Subject.CommonName)
 	})
+}
+
+// The legacy answer (201, plain application/pkcs7-mime) is for the clients that
+// still need it; everything else gets what RFC 7030 4.2.3 describes.
+func TestEnrollResponseDependsOnClient(t *testing.T) {
+	tests := []struct {
+		userAgent   string
+		legacy      bool
+		description string
+	}{
+		{"fioconfig-client/2", true, "fioconfig JSON requests identify like this"},
+		{"Go-http-client/1.1", true, "fioconfig mp-90 to mp-96 EST requests: Go's default over HTTP/1.1"},
+		{"Go-http-client/2.0", true, "Go's default over HTTP/2"},
+		{"fioconfig-client/3", false, "newer fioconfig accepts the standard answer"},
+		{"est-test-client/1.0", false, "a standards-compliant client"},
+		{"curl/8.5.0", false, "curl"},
+		{"libest/3.2.0", false, "libest"},
+	}
+	for _, test := range tests {
+		t.Run(test.userAgent, func(t *testing.T) {
+			WithEstServer(t, func(tc testClient) {
+				tc.ua = test.userAgent
+				wantCode, wantType := 200, mimeTypePKCS7CertsOnly
+				if test.legacy {
+					wantCode, wantType = 201, mimeTypePKCS7
+				}
+
+				cn := random.String(10)
+				kp := tc.svc.createTlsKP(t, tc.ctx, cn)
+				_, csr := createB64CsrDer(t, cn)
+				for _, path := range []string{"simpleenroll", "simplereenroll"} {
+					rc, data := tc.POST(t, "/.well-known/est/"+path, csr, kp, checkHeaderValue("content-type", wantType))
+					require.Equal(t, wantCode, rc, "%s as %s (%s): %s", path, test.userAgent, test.description, string(data))
+				}
+			})
+		})
+	}
 }
 
 func TestSimpleReEnrollChecksSubject(t *testing.T) {
